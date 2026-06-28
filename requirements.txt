@@ -1,0 +1,6 @@
+openai>=1.0.0,<2
+anthropic>=0.40.0,<1
+google-genai>=1.0.0,<2
+streamlit>=1.30.0,<2
+pytest>=8.0.0,<9
+

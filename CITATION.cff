@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use this benchmark code, please cite the software repository and the archived data package."
+title: "Corte IDH LLM Benchmark Code"
+version: "1.0.0"
+date-released: "2026-06-28"
+authors:
+  - family-names: "Silva"
+    given-names: "Luiz"
+keywords:
+  - "legal benchmark"
+  - "large language models"
+  - "Inter-American Court of Human Rights"
+  - "document-first evaluation"
+  - "Portuguese"
+license: "MIT"
+repository-code: "[URL GitHub a preencher]"
+url: "[URL GitHub a preencher]"
+abstract: "Code, runners, scoring scripts and benchmark artifacts for a Portuguese legal LLM benchmark over Brazilian cases decided by the Inter-American Court of Human Rights."
+references:
+  - type: "data"
+    title: "Corte IDH LLM Benchmark Data"
+    url: "[DOI/URL Zenodo a preencher]"
+

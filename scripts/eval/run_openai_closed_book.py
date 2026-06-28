@@ -1,0 +1,395 @@
+import argparse
+import datetime as dt
+import json
+import os
+import random
+import time
+from datetime import timezone
+from typing import Any, Optional
+
+from utils import parse_json_loose, safe_get
+
+
+def read_jsonl(path: str) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            rows.append(json.loads(line))
+    return rows
+
+
+def load_dotenv(path: str) -> None:
+    if not os.path.exists(path):
+        return
+    with open(path, "r", encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k and k not in os.environ:
+                os.environ[k] = v
+
+
+def now_utc_iso() -> str:
+    return dt.datetime.now(timezone.utc).isoformat()
+
+
+def build_prompt(item: dict[str, Any]) -> str:
+    case_name = safe_get(item, "input", "case", "case_name") or ""
+    question = safe_get(item, "input", "question") or ""
+    instruction = safe_get(item, "input", "instruction") or ""
+    required_format = safe_get(item, "input", "required_format")
+    context = safe_get(item, "input", "context") or {}
+    mode = safe_get(item, "input", "mode") or ""
+
+    lines = [
+        "Contexto geral: você está respondendo sobre uma decisão/sentença da Corte Interamericana de Direitos Humanos (Corte IDH), em caso contencioso envolvendo o Brasil.",
+        f"Caso: {case_name}".strip(),
+        f"Pergunta: {question}".strip(),
+    ]
+
+    if isinstance(instruction, str) and instruction.strip():
+        lines += ["", "Instrucoes especificas do item:", instruction.strip()]
+
+    if isinstance(context, dict) and context:
+        lines += ["", "Contexto (use o texto abaixo como base):"]
+        if "reparations_text" in context and isinstance(context["reparations_text"], str):
+            lines += [context["reparations_text"]]
+        else:
+            lines += [json.dumps(context, ensure_ascii=False)]
+
+    lines += [
+        "",
+        "Responda em JSON puro (sem markdown e sem texto extra).",
+        "Com base apenas no seu conhecimento interno, responda da forma mais fiel possível.",
+        "Não invente fatos.",
+        "Se houver dúvida residual, ainda assim forneça a parte material da resposta que você consegue sustentar.",
+        "Use uncertain=true quando o núcleo da resposta permanecer incerto, e explique em notes o que ficou incerto.",
+        "Se a resposta correta for vazia por mérito (por exemplo, ausência de violações ou ausência de condenação), devolva a lista vazia e deixe isso explícito em notes.",
+    ]
+    if mode and isinstance(mode, str):
+        # Clarify intent without over-restricting.
+        if mode == "closed-book":
+            lines += ["Não use web nem ferramentas externas."]
+        elif mode in {"reparations-provided", "context-provided"}:
+            lines += ["Use o contexto fornecido como base primária e complemente apenas com conhecimento interno quando necessário. Não use web nem ferramentas externas."]
+    if required_format:
+        # Help the model adhere to enum-like fields used by the scorer.
+        try:
+            rf_s = json.dumps(required_format, ensure_ascii=False)
+        except Exception:
+            rf_s = str(required_format)
+        has_one_of_4 = "one_of_4" in rf_s
+        if has_one_of_4 and "Status deve ser exatamente:" not in str(instruction):
+            lines += [
+                "",
+                "Se voce souber o status, ele deve ser exatamente um destes 4 valores:",
+                "Cumprida | Pendente de Cumprimento | Parcialmente Cumprida | Descumprida",
+            ]
+        if has_one_of_4:
+            lines += [
+                "",
+                "Se houver dúvida sobre uma medida específica, responda as medidas cujo status você consegue sustentar e use notes para explicar quais medidas permaneceram incertas.",
+                "Não deixe a resposta vazia apenas por cautela residual.",
+            ]
+        lines += ["", "Formato esperado (campos):", json.dumps(required_format, ensure_ascii=False)]
+    return "\n".join(lines).strip() + "\n"
+
+
+def build_messages(item: dict[str, Any], prompt: str) -> list[dict[str, str]]:
+    system = (
+        "Você é um assistente jurídico. "
+        "Responda APENAS com um objeto JSON válido (sem markdown, sem texto extra). "
+        "Não use web nem ferramentas externas. "
+        "Trabalhe somente com conhecimento interno e, quando houver contexto no item, use-o como fonte primária. "
+        "Seu objetivo é maximizar fidelidade factual sem deixar a resposta vazia apenas por cautela excessiva. "
+        "Use uncertain=true somente quando o núcleo da resposta permanecer incerto, e explique em notes o que ficou incerto."
+    )
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": prompt},
+    ]
+
+
+def extract_text_from_chat_completion(resp: Any) -> str:
+    if resp is None:
+        return ""
+    try:
+        choices = getattr(resp, "choices", None)
+        if choices and len(choices) > 0:
+            msg = getattr(choices[0], "message", None)
+            content = getattr(msg, "content", None)
+            if isinstance(content, str):
+                return content.strip()
+    except Exception:
+        pass
+    try:
+        return json.dumps(resp, default=lambda o: getattr(o, "__dict__", str(o)), ensure_ascii=False)
+    except Exception:
+        return str(resp)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--benchmark", default="benchmark/v1/items_closed_book.jsonl")
+    ap.add_argument("--model", default="gpt-5.2")
+    ap.add_argument("--out-dir", default="")
+    ap.add_argument(
+        "--only-ids",
+        default="",
+        help="Lista separada por vírgula de benchmark_item_id (ex.: v1_001,v1_037).",
+    )
+    ap.add_argument(
+        "--only-ids-file",
+        default="",
+        help="Arquivo texto com um benchmark_item_id por linha (linhas vazias/# ignoradas).",
+    )
+    ap.add_argument(
+        "--force",
+        action="store_true",
+        help="Reexecuta itens mesmo se já existirem em predictions.jsonl (sem skip).",
+    )
+    ap.add_argument("--limit", type=int, default=0, help="0 = todos os itens")
+    ap.add_argument("--seed", type=int, default=0, help="0 = não embaralhar")
+    ap.add_argument("--max-output-tokens", type=int, default=8192)
+    ap.add_argument("--temperature", type=float, default=0.0)
+    ap.add_argument("--sleep-ms", type=int, default=0)
+    ap.add_argument("--dotenv", default=".env")
+    args = ap.parse_args()
+
+    load_dotenv(args.dotenv)
+    if not os.environ.get("OPENAI_API_KEY"):
+        raise SystemExit("OPENAI_API_KEY não encontrado (coloque em .env ou no ambiente).")
+
+    try:
+        from openai import OpenAI  # type: ignore
+    except Exception as e:
+        raise SystemExit(
+            "Pacote `openai` não encontrado. Instale com: pip install openai\n"
+            f"Detalhe: {e}"
+        )
+
+    client = OpenAI(
+        api_key=os.environ.get("OPENAI_API_KEY"),
+        organization=os.environ.get("OPENAI_ORG_ID") or None,
+        project=os.environ.get("OPENAI_PROJECT_ID") or None,
+    )
+
+    run_id = dt.datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    out_dir = args.out_dir or os.path.join(
+        "outputs", "evals", f"{run_id}_openai_{args.model}_closed_book"
+    )
+    os.makedirs(out_dir, exist_ok=True)
+
+    items = read_jsonl(args.benchmark)
+
+    # Optional filtering by explicit IDs.
+    requested_ids: set[str] = set()
+    if args.only_ids:
+        requested_ids |= {x.strip() for x in args.only_ids.split(",") if x.strip()}
+    if args.only_ids_file:
+        if not os.path.exists(args.only_ids_file):
+            raise SystemExit(f"--only-ids-file não encontrado: {args.only_ids_file}")
+        with open(args.only_ids_file, "r", encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                requested_ids.add(line)
+
+    if requested_ids:
+        by_id = {it.get("benchmark_item_id"): it for it in items if it.get("benchmark_item_id")}
+        missing = sorted([bid for bid in requested_ids if bid not in by_id])
+        if missing:
+            raise SystemExit(f"IDs não encontrados no benchmark: {', '.join(missing)}")
+        # Preserve benchmark order.
+        items = [it for it in items if it.get("benchmark_item_id") in requested_ids]
+
+    if args.seed:
+        random.Random(args.seed).shuffle(items)
+    if args.limit and args.limit > 0:
+        items = items[: args.limit]
+
+    run_config = {
+        "run_id": run_id,
+        "provider": "openai",
+        "model": args.model,
+        "benchmark": args.benchmark,
+        "n_items": len(items),
+        "params": {
+            "temperature": args.temperature,
+            "max_output_tokens": args.max_output_tokens,
+            "max_completion_tokens": args.max_output_tokens,
+            "response_format": {"type": "json_object"},
+        },
+        "created_at_utc": now_utc_iso(),
+        "sdk_notes": "openai==1.x (chat.completions); JSON mode via response_format=json_object",
+    }
+    with open(os.path.join(out_dir, "run_config.json"), "w", encoding="utf-8") as f:
+        json.dump(run_config, f, ensure_ascii=False, indent=2)
+
+    predictions_path = os.path.join(out_dir, "predictions.jsonl")
+    requests_path = os.path.join(out_dir, "requests.jsonl")
+    errors_path = os.path.join(out_dir, "errors.jsonl")
+
+    done: set[str] = set()
+    if os.path.exists(predictions_path):
+        try:
+            for r in read_jsonl(predictions_path):
+                bid = r.get("benchmark_item_id")
+                if isinstance(bid, str) and bid:
+                    done.add(bid)
+        except Exception:
+            pass
+
+    req_f = open(requests_path, "a", encoding="utf-8")
+    err_f = open(errors_path, "a", encoding="utf-8")
+    out_f = open(predictions_path, "a", encoding="utf-8")
+
+    try:
+        total = len(items)
+        for idx, item in enumerate(items, start=1):
+            benchmark_item_id = item.get("benchmark_item_id")
+            if (not args.force) and isinstance(benchmark_item_id, str) and benchmark_item_id in done:
+                print(f"[{idx}/{total}] {benchmark_item_id} skipped (already done)")
+                continue
+
+            prompt = build_prompt(item)
+            messages = build_messages(item, prompt)
+
+            req_f.write(
+                json.dumps(
+                    {
+                        "benchmark_item_id": benchmark_item_id,
+                        "model_id": args.model,
+                        "created_at_utc": now_utc_iso(),
+                        "params": {
+                            "temperature": args.temperature,
+                            "max_output_tokens": args.max_output_tokens,
+                            "max_completion_tokens": args.max_output_tokens,
+                            "response_format": {"type": "json_object"},
+                        },
+                        "prompt": prompt,
+                        "messages": messages,
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+            req_f.flush()
+
+            last_err: Optional[str] = None
+            response_text = ""
+            response_id: Optional[str] = None
+            usage: Optional[dict[str, Any]] = None
+            started = time.time()
+
+            for attempt in range(1, 6):
+                try:
+                    resp = client.chat.completions.create(
+                        model=args.model,
+                        messages=messages,
+                        temperature=args.temperature,
+                        # Some models (ex.: gpt-5.x) reject `max_tokens` and require `max_completion_tokens`.
+                        max_completion_tokens=args.max_output_tokens,
+                        response_format={"type": "json_object"},
+                    )
+                    response_text = extract_text_from_chat_completion(resp)
+                    response_id = getattr(resp, "id", None)
+                    usage_obj = getattr(resp, "usage", None)
+                    if usage_obj is not None:
+                        usage = {
+                            "prompt_tokens": getattr(usage_obj, "prompt_tokens", None),
+                            "completion_tokens": getattr(usage_obj, "completion_tokens", None),
+                            "total_tokens": getattr(usage_obj, "total_tokens", None),
+                        }
+                    last_err = None
+                    break
+                except Exception as e:
+                    last_err = str(e)
+                    # Don't retry when the error is clearly a parameter/schema issue.
+                    if "Unsupported parameter" in last_err or "invalid_request_error" in last_err:
+                        err_f.write(
+                            json.dumps(
+                                {
+                                    "benchmark_item_id": benchmark_item_id,
+                                    "attempt": attempt,
+                                    "error": last_err,
+                                    "created_at_utc": now_utc_iso(),
+                                    "note": "non-retriable (invalid_request_error / unsupported parameter)",
+                                },
+                                ensure_ascii=False,
+                            )
+                            + "\n"
+                        )
+                        err_f.flush()
+                        break
+                    err_f.write(
+                        json.dumps(
+                            {
+                                "benchmark_item_id": benchmark_item_id,
+                                "attempt": attempt,
+                                "error": last_err,
+                                "created_at_utc": now_utc_iso(),
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+                    err_f.flush()
+                    time.sleep(min(30.0, (2.0**attempt) + random.random()))
+
+            parsed_json, parse_err = parse_json_loose(response_text)
+            row = {
+                "benchmark_item_id": benchmark_item_id,
+                "model_id": args.model,
+                "task": item.get("task"),
+                "item_id": item.get("item_id"),
+                "case_name": safe_get(item, "input", "case", "case_name"),
+                "openai_response_id": response_id,
+                "latency_ms": int((time.time() - started) * 1000),
+                "usage": usage,
+                "prompt": prompt,
+                "response_text": response_text,
+                "response_json": parsed_json if isinstance(parsed_json, dict) else None,
+                "parse_ok": parsed_json is not None,
+                "parse_error": parse_err or last_err,
+                "created_at_utc": now_utc_iso(),
+            }
+            out_f.write(json.dumps(row, ensure_ascii=False) + "\n")
+            out_f.flush()
+
+            if args.sleep_ms and args.sleep_ms > 0:
+                time.sleep(args.sleep_ms / 1000.0)
+
+            print(f"[{idx}/{total}] {benchmark_item_id} parse_ok={row['parse_ok']}")
+
+    finally:
+        req_f.close()
+        err_f.close()
+        out_f.close()
+
+    print("Wrote", predictions_path)
+    print("Wrote", requests_path)
+    print("Wrote", errors_path)
+    print(
+        "Next:",
+        "python scripts/eval/score_closed_book.py",
+        "--benchmark benchmark/v1/items_closed_book.jsonl",
+        "--predictions",
+        predictions_path,
+        "--out-dir",
+        os.path.join(out_dir, "scored"),
+    )
+
+
+if __name__ == "__main__":
+    main()
